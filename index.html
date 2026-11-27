@@ -970,7 +970,7 @@ VIEWS.item = (id) => {
       </div>${i.obs ? `<p class="small muted" style="margin:10px 0 0">${esc(i.obs)}</p>` : ''}
       ${i.ativo === false ? '<p class="small" style="color:var(--bad)"><b>Material desativado.</b></p>' : ''}
     </div>
-    ${sup ? `<div class="row wrap" style="margin-bottom:12px"><button class="btn grow" data-a="editar-item" data-i="${i.id}">Editar</button></div>` : ''}
+    <div class="row wrap" style="margin-bottom:12px"><button class="btn grow primary" data-a="pdf-item" data-i="${i.id}">Exportar PDF</button>${sup ? `<button class="btn grow" data-a="editar-item" data-i="${i.id}">Editar</button>` : ''}</div>
     <div class="card" style="padding:6px 8px"><div class="tw"><table class="tb"><thead><tr><th>Caixa</th><th class="n">Saldo</th><th>Contado em</th><th class="n">Repor</th></tr></thead><tbody>
       ${caixas().map((c) => { const u = ultContagem(c.id, i.id); return `<tr><td><a href="#caixa/${encodeURIComponent(c.id)}">${esc(c.numero)}</a> <span class="small muted">${esc(c.posto || '')}</span></td>
         <td class="n" ${abaixoMin(c.id, i) ? 'style="color:var(--bad);font-weight:800"' : ''}>${u ? fq(saldo(c.id, i.id)) : '—'}</td><td class="small">${u ? fmtDia(u.em) : 'nunca'}</td><td class="n">${sugestao(c.id, i) ? fq(sugestao(c.id, i)) : '—'}</td></tr>`; }).join('')}
@@ -1251,6 +1251,84 @@ function exportarReserva(r) {
   const l = [['Código SAP', 'Material', 'Quantidade', 'Unidade', 'Recebido']];
   for (const x of r.linhas) l.push([x.codigo, x.nome, x.qtd, x.unidade, x.recebido || 0]);
   baixar(`reserva-${r.numero || fmtDia(r.criadaEm).replace(/\//g, '-')}.csv`, csv(l), 'text/csv');
+}
+/* PDF "onde tem o material": gerado aqui mesmo (sem biblioteca, funciona sem internet), A4, Helvetica */
+function pdfMaterial(i) {
+  const W = 595, H = 842, M = 40;
+  const win = { '“': 147, '”': 148, '‘': 145, '’': 146, '–': 150, '—': 151, '•': 149, '…': 133, '€': 128 };
+  const enc = (s) => [...String(s ?? '')].map((ch) => { const c = ch.charCodeAt(0); const b = c < 256 ? c : (win[ch] || 63); const x = String.fromCharCode(b); return x === '(' || x === ')' || x === '\\' ? '\\' + x : x; }).join('');
+  const larg = (s, t) => [...String(s)].reduce((a, ch) => a + (/[0-9]/.test(ch) ? 0.556 : /[A-ZÀ-Ý]/.test(ch) ? 0.68 : /[ .,:;·il|]/.test(ch) ? 0.28 : 0.52), 0) * t;
+  const cor = (h) => [1, 3, 5].map((k) => (parseInt(h.slice(k, k + 2), 16) / 255).toFixed(3)).join(' ');
+  const paginas = []; let ops, y;
+  const txt = (s, x, yy, t = 10, negrito, c = '#2b3a48', direita) => ops.push(`BT /${negrito ? 'F2' : 'F1'} ${t} Tf ${cor(c)} rg ${(direita ? x - larg(s, t) : x).toFixed(1)} ${yy.toFixed(1)} Td (${enc(s)}) Tj ET`);
+  const ret = (x, yy, w, h, c) => ops.push(`${cor(c)} rg ${x} ${yy.toFixed(1)} ${w} ${h} re f`);
+  const quebra = (s, t, max) => { const out = []; let l = ''; for (const p of String(s).split(' ')) { const n = l ? l + ' ' + p : p; if (l && larg(n, t) > max) { out.push(l); l = p; } else l = n; } if (l) out.push(l); return out; };
+  const novaPagina = () => {
+    ops = []; paginas.push(ops);
+    ret(0, H - 54, W, 54, '#043865');
+    txt('Materiais · Onde tem o material', M, H - 33, 14, true, '#ffffff');
+    const u = D().config.unidade; if (u) txt(u, W - M, H - 33, 10, false, '#cfe3f3', true);
+    y = H - 84;
+  };
+  const precisa = (h) => { if (y - h < 50) novaPagina(); };
+  novaPagina();
+  for (const l of quebra(i.nome, 17, W - 2 * M)) { txt(l, M, y, 17, true, '#043865'); y -= 21; }
+  txt([i.codigo ? 'SAP ' + i.codigo : '', i.tipo, i.unidade].filter(Boolean).join(' · '), M, y, 10, false, '#5f7180'); y -= 30;
+  const cxs = caixas();
+  const linhas = cxs.map((c) => { const u = ultContagem(c.id, i.id), s = saldo(c.id, i.id);
+    const sit = !u ? ['nunca contada', '#5f7180'] : s <= 0 ? ['sem saldo', '#c62828'] : abaixoMin(c.id, i) ? ['abaixo do mínimo', '#c62828'] : ['ok', '#2e7d32'];
+    return { c, u, s, sit }; });
+  const tem = linhas.filter((l) => l.u && l.s > 0);
+  txt(fq(saldoTotal(i)), M, y, 26, true, '#043865');
+  txt(`${i.unidade || 'un'} nas caixas`, M + larg(fq(saldoTotal(i)), 26) + 8, y, 12, false, '#5f7180');
+  txt(`Mínimo por caixa: ${fq(i.minimo)}   ·   Máximo por caixa: ${fq(i.maximo)}`, W - M, y + 2, 10, false, '#5f7180', true); y -= 24;
+  for (const l of quebra(tem.length ? 'Tem em: ' + tem.map((l) => `${l.c.numero}${l.c.posto ? ' (' + l.c.posto + ')' : ''} = ${fq(l.s)}`).join(';  ') : 'Nenhuma caixa com saldo deste material.', 10, W - 2 * M)) { txt(l, M, y, 10, true); y -= 14; }
+  y -= 12;
+  const col = [M + 8, M + 70, M + 300, M + 330, M + 430];
+  const cab = () => { ret(M, y - 6, W - 2 * M, 20, '#e3ebf0'); ['Caixa', 'Posto', 'Saldo', 'Situação', 'Contado em'].forEach((h, k) => txt(h, k === 2 ? col[2] + 20 : col[k], y, 9, true, '#043865', k === 2)); y -= 22; };
+  cab();
+  linhas.forEach((l, k) => {
+    if (y < 60) { novaPagina(); cab(); }
+    if (k % 2) ret(M, y - 6, W - 2 * M, 20, '#f5f8fa');
+    txt(l.c.numero, col[0], y, 10, true);
+    txt(l.c.posto || '—', col[1], y, 10);
+    txt(l.u ? fq(l.s) : '—', col[2] + 20, y, 10, true, l.sit[1] === '#c62828' ? '#c62828' : '#2b3a48', true);
+    txt(l.sit[0], col[3], y, 10, false, l.sit[1]);
+    txt(l.u ? fmt(l.u.em, true) : '—', col[4], y, 10, false, '#5f7180');
+    y -= 20;
+  });
+  if (!linhas.length) { txt('Nenhuma caixa cadastrada.', M + 8, y, 10); y -= 20; }
+  const movs = D().movs.filter((m) => m.itemId === i.id && !m.estorno).sort((a, b) => (b.em > a.em ? 1 : -1)).slice(0, 10);
+  if (movs.length) {
+    y -= 14; precisa(40); txt('Últimos abastecimentos', M, y, 12, true, '#043865'); y -= 18;
+    for (const m of movs) { precisa(16); txt(fmt(m.em, true), M + 8, y, 9, false, '#5f7180'); txt(m.caixaId ? nomeCaixa(caixaPorId(m.caixaId)) : 'sem caixa', M + 100, y, 9); txt('+' + fq(m.qtd), M + 330, y, 9, true, '#2b3a48', true); txt('por ' + (m.por || '—'), M + 345, y, 9, false, '#5f7180'); y -= 14; }
+  }
+  paginas.forEach((p, k) => { ops = p;
+    txt(`Gerado em ${fmt(Date.now(), true)} por ${quem()} · saldo = última contagem da caixa + abastecimentos depois dela`, M, 26, 8, false, '#5f7180');
+    if (paginas.length > 1) txt(`${k + 1}/${paginas.length}`, W - M, 26, 8, false, '#5f7180', true); });
+  // monta o arquivo PDF
+  const objs = [], n = paginas.length, f1 = 3 + 2 * n, f2 = f1 + 1;
+  objs[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+  objs[2] = `<< /Type /Pages /Kids [${paginas.map((_, k) => `${3 + 2 * k} 0 R`).join(' ')}] /Count ${n} >>`;
+  paginas.forEach((p, k) => { const s = p.join('\n');
+    objs[3 + 2 * k] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 ${f1} 0 R /F2 ${f2} 0 R >> >> /Contents ${4 + 2 * k} 0 R >>`;
+    objs[4 + 2 * k] = `<< /Length ${s.length} >>\nstream\n${s}\nendstream`; });
+  objs[f1] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
+  objs[f2] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
+  let out = '%PDF-1.4\n%\xe2\xe3\xcf\xd3\n'; const pos = [];
+  for (let k = 1; k < objs.length; k++) { pos[k] = out.length; out += `${k} 0 obj\n${objs[k]}\nendobj\n`; }
+  const xref = out.length;
+  out += `xref\n0 ${objs.length}\n0000000000 65535 f \n${pos.slice(1).map((p) => String(p).padStart(10, '0') + ' 00000 n \n').join('')}trailer\n<< /Size ${objs.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return new Blob([Uint8Array.from(out, (c) => c.charCodeAt(0))], { type: 'application/pdf' });
+}
+async function exportarPdfMaterial(i) {
+  const nome = `onde-tem-${(i.codigo || i.nome).normalize('NFD').replace(/[^\w]+/g, '-').replace(/^-|-$/g, '').toLowerCase()}-${hoje()}.pdf`;
+  const blob = pdfMaterial(i);
+  const arq = new File([blob], nome, { type: 'application/pdf' });
+  if (navigator.canShare && navigator.canShare({ files: [arq] })) {
+    try { await navigator.share({ files: [arq], title: i.nome, text: `Onde tem: ${i.nome}` }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  baixar(nome, blob, 'application/pdf'); toast('PDF baixado');
 }
 async function compartilharTexto(txt) {
   if (navigator.share) { try { await navigator.share({ text: txt }); return; } catch (e) { if (e.name === 'AbortError') return; } }
@@ -1667,6 +1745,7 @@ const ACOES = {
   'rel-csv': exportarConsumo,
   'estoque-csv': exportarEstoque,
   imprimir: () => window.print(),
+  'pdf-item': (el) => exportarPdfMaterial(itemPorId(el.dataset.i)),
   'rel-resumo': () => compartilharTexto(resumoTexto()),
   'salvar-cfg': () => {
     const linhas = (s) => [...new Set($(s).value.split('\n').map((x) => x.trim()).filter(Boolean))];

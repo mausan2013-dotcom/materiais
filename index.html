@@ -325,9 +325,13 @@ function retornosEntre(de, ate) {
 // o retorno vigente: o mais recente que já começou (vale por 2 dias, até o retorno da equipe seguinte)
 // só vale a cobrança de retornos depois que o app entrou em uso (antes da 1ª contagem não há o que cobrar)
 function retornoCobrado(r, a = new Date()) {
-  const vs = contagensValidas(); if (!vs.length) return r.fim > a;
-  return r.prox > new Date(vs.reduce((m, x) => (x.fechadaEm < m ? x.fechadaEm : m), vs[0].fechadaEm));
+  const vs = contagensValidas(); if (!vs.length && !D().inicioUso) return r.fim > a;
+  return r.prox > new Date(inicioDoUso(vs));
 }
+// data da 1ª contagem do app (guardada à parte porque a limpeza semanal tira as antigas do aparelho)
+const inicioDoUso = (lista) => lista.reduce((m, x) => (!m || x.fechadaEm < m ? x.fechadaEm : m), D().inicioUso || '');
+// retorno que terminou antes da última limpeza: o aparelho já não tem as contagens para julgar
+const semDados = (r) => !!D().podaEm && r.prox <= new Date(D().podaEm);
 function retornoVigente(a = new Date()) { const l = retornosEntre(somaDias(a, -4), a).filter((r) => r.ini <= a && retornoCobrado(r, a)); return l[l.length - 1] || null; }
 // situação de cada caixa num retorno: ok (contada no turno 06–14) · tarde (depois do turno) · falta (ainda dá tempo) · perdeu (venceu sem contar)
 function coberturaRetorno(r, a = new Date()) {
@@ -494,7 +498,7 @@ function escalaHtml(de, ate) {
   const dias = []; for (let d = de; d <= ate; d = somaDias(d, 1)) dias.push(d);
   const sv = emServico(), hojeZ = diaZero(new Date()), rets = {};
   for (const r of retornosEntre(de, ate)) { if (r.ini > new Date()) { rets[r.equipe + +r.data] = '★'; continue; }
-    if (!retornoCobrado(r)) continue;
+    if (!retornoCobrado(r) || semDados(r)) continue;
     const cob = coberturaRetorno(r); rets[r.equipe + +r.data] = nContados(cob) === cob.length ? '✓' : new Date() >= r.fim ? '✕' : '…'; }
   return `<div class="tw"><table class="escala"><thead><tr><th></th>${dias.map((d) => `<th ${+d === +hojeZ ? 'style="color:var(--title)"' : ''}>${dm(d)}<br><span>${SEMANA[d.getDay()]}</span></th>`).join('')}</tr></thead><tbody>
     ${EQUIPES.map((e) => `<tr><th>${e}</th>${dias.map((d) => { const c = escalaDia(e, d), rt = rets[e + +d]; return `<td class="e${c} ${+d === +sv.data && e === sv.equipe && c === sv.h ? 'agora' : ''} ${rt ? 'ret' : ''}">${c}${rt ? `<small>${rt}</small>` : ''}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>
@@ -664,7 +668,8 @@ const FotoDB = {
   abrir() { return this._p || (this._p = new Promise((res, rej) => { const q = indexedDB.open('materiais_fotos', 1); q.onupgradeneeded = () => q.result.createObjectStore('f'); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); })); },
   async tx(modo, fn) { const db = await this.abrir(); return new Promise((res, rej) => { const t = db.transaction('f', modo), r = fn(t.objectStore('f')); t.oncomplete = () => res(r.result); t.onerror = () => rej(t.error); }); },
   salvar(id, blob) { return this.tx('readwrite', (st) => st.put(blob, id)); },
-  ler(id) { return this.tx('readonly', (st) => st.get(id)); }
+  ler(id) { return this.tx('readonly', (st) => st.get(id)); },
+  apagar(id) { return this.tx('readwrite', (st) => st.delete(id)); }
 };
 const fotosEnv = { ler() { try { return JSON.parse(localStorage.getItem('materiais_fotos_env')) || {}; } catch (e) { return {}; } }, marcar(id) { const o = this.ler(); o[id] = 1; try { localStorage.setItem('materiais_fotos_env', JSON.stringify(o)); } catch (e) {} } };
 const fotosPendentes = () => { const env = fotosEnv.ler(); return D().contagens.filter((c) => c.foto && c.foto.disp === D().dispositivo && !env[c.id]).length; };
@@ -1119,6 +1124,7 @@ function intervalo() {
     ini = rel.de ? new Date(rel.de + 'T00:00:00') : new Date(0);
     if (rel.ate) fim.setTime(new Date(rel.ate + 'T23:59:59.999'));
   }
+  if (D().podaEm && ini < new Date(D().podaEm)) ini = new Date(D().podaEm);
   return [ini, fim];
 }
 const noPeriodo = (ts) => { const [a, b] = intervalo(); const t = new Date(ts); return t >= a && t <= b; };
@@ -1151,7 +1157,7 @@ function tabelaGrupo(titulo, linhas, comValor, rotulo) {
 }
 // contagem geral no dia de retorno da folga: uma linha por retorno (da escala), com o resultado
 function cardAderencia() {
-  const rs = retornosEntre(somaDias(new Date(), -30), new Date()).filter((r) => r.ini <= new Date() && retornoCobrado(r)).reverse();
+  const rs = retornosEntre(somaDias(new Date(), -30), new Date()).filter((r) => r.ini <= new Date() && retornoCobrado(r) && !semDados(r)).reverse();
   if (!rs.length) return '';
   const linhas = rs.map((r) => {
     const cob = coberturaRetorno(r), tot = cob.length, no = cob.filter((x) => x.estado === 'ok').length, dep = cob.filter((x) => x.estado === 'tarde').length;
@@ -1200,6 +1206,7 @@ VIEWS.relatorios = () => {
       <button class="btn grow" data-a="imprimir">Imprimir / PDF</button>
       <button class="btn grow" data-a="rel-resumo">Compartilhar resumo</button>
     </div>
+    ${D().podaEm ? `<p class="small muted" style="margin:0 4px 10px">Este aparelho mostra o consumo desde sábado ${fmtDia(D().podaEm)} (limpeza semanal). O histórico anterior continua guardado na nuvem.</p>` : ''}
     ${!cons.length ? '<div class="card muted">Nenhum consumo no período. O consumo aparece a partir da segunda contagem de cada caixa.</div>' : ''}
     ${cardAderencia()}
     <div class="lado">
@@ -1372,7 +1379,7 @@ VIEWS.ajustes = () => {
       <div class="row wrap"><button class="btn grow" data-a="estoque-csv">Saldo das caixas (CSV)</button><button class="btn grow" data-a="backup">Backup (JSON)</button><button class="btn grow" data-a="restaurar">Restaurar backup</button></div>
       ${Nuvem.ativa() ? '' : '<button class="btn full danger" data-a="apagar">Apagar todos os dados deste aparelho</button>'}
     </div>
-    <div class="card small muted">Materiais · v3.6 · mesmos logins da Ferramentaria</div>
+    <div class="card small muted">Materiais · v3.7 · mesmos logins da Ferramentaria</div>
     </div></div>`;
 };
 let caixasNaTela = null;  // ids listados quando a tela de Ajustes foi desenhada
@@ -1444,6 +1451,37 @@ function juntarCaixas(cfg, outras, outrasValem = true) {
   }
   if (mudou) cfg.caixas.sort((a, b) => a.numero.localeCompare(b.numero, 'pt', { numeric: true }));
   return mudou;
+}
+
+/* ---------- Limpeza semanal do aparelho ----------
+   Todo sábado as contagens antigas saem SÓ DESTE APARELHO (a nuvem guarda tudo; nada é enviado como exclusão).
+   Ficam: as 2 últimas de cada material em cada caixa (saldo continua certo, mesmo com um estorno),
+   as da semana e do retorno em andamento, e tudo o que a nuvem ainda não confirmou (inclusive foto). */
+const PRIMEIRA_LIMPEZA = new Date(2026, 11, 5);
+function corteSemanal(a = new Date()) { const d = diaZero(a); d.setDate(d.getDate() - ((d.getDay() + 1) % 7)); return d; }
+function podar(emBaixa) {
+  if (!Nuvem.ativa() || deFabrica(D().config)) return 0;
+  const corte = corteSemanal();
+  if (corte < PRIMEIRA_LIMPEZA || (!emBaixa && D().podaEm >= corte.toISOString())) return 0;
+  D().inicioUso = inicioDoUso(D().contagens);
+  const ret = retornoVigente();
+  const desde = (ret && ret.ini < corte ? ret.ini : corte).toISOString();
+  const cadastradas = new Set(D().config.caixas.map((c) => c.id)), vezes = {}, manter = new Set();
+  for (const c of contagensValidas().sort((a, b) => (a.fechadaEm < b.fechadaEm ? 1 : -1))) {
+    if (!cadastradas.has(c.caixaId)) continue;
+    for (const l of c.linhas) { const k = K(c.caixaId, l.itemId); vezes[k] = (vezes[k] || 0) + 1; if (vezes[k] <= 2) manter.add(c.id); }
+  }
+  const env = Nuvem.sinc.enviado.contagens, fotos = fotosEnv.ler(), fora = [];
+  D().contagens = D().contagens.filter((c) => {
+    const fica = c.fechadaEm >= desde || manter.has(c.id) || env[c.id] !== digital(c) || (c.foto && c.foto.disp === D().dispositivo && !fotos[c.id]);
+    if (!fica) fora.push(c.id);
+    return fica;
+  });
+  for (const id of fora) { delete env[id]; delete fotos[id]; FotoDB.apagar(id).catch(() => {}); }
+  try { localStorage.setItem('materiais_fotos_env', JSON.stringify(fotos)); } catch (e) {}
+  D().podaEm = corte.toISOString();
+  versao++;
+  return fora.length;
 }
 
 const Nuvem = {
@@ -1592,9 +1630,14 @@ const Nuvem = {
         let maior = cursor;
         for (let offset = 0; ; offset += 1000) {
           const linhas = await this.api(`${TABELA[col]}?select=id,dados,sinc_em&sinc_em=gte.${encodeURIComponent(desde)}&order=sinc_em.asc,id.asc&limit=1000&offset=${offset}`);
-          let novas = false;
-          for (const l of linhas) { if (this.receber(col, l, primeira)) novas = true; maior = Math.max(maior, Date.parse(l.sinc_em)); }
-          if (novas) { chegou = true; gravar(); }
+          const novas = [];
+          for (const l of linhas) { if (this.receber(col, l, primeira)) novas.push(l.id); maior = Math.max(maior, Date.parse(l.sinc_em)); }
+          if (novas.length) {
+            // 1º download, ou antiga que voltou depois da limpeza desta semana: limpa antes de gravar
+            if (col === 'contagens' && (primeira || D().podaEm === corteSemanal().toISOString())) podar(true);
+            if (novas.some((id) => this.obter(col, id))) chegou = true;
+            gravar();
+          }
           if (linhas.length < 1000) break;
         }
         this.sinc.cursor[col] = maior;
@@ -1611,6 +1654,8 @@ const Nuvem = {
         }
       }
       try { await this.enviarFotos(); } catch (e) { if (!(e instanceof TypeError)) this.erroFoto = e.message; }
+      // só depois de uma sincronização completa
+      if (podar()) { chegou = true; gravar(); }
       this.sinc.ultima = agora();
       this.estado = 'ok'; this.erro = '';
     } catch (e) {

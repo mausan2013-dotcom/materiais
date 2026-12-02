@@ -1477,8 +1477,8 @@ function podar(emBaixa) {
     if (!fica) fora.push(c.id);
     return fica;
   });
-  for (const id of fora) { delete env[id]; delete fotos[id]; FotoDB.apagar(id).catch(() => {}); }
-  try { localStorage.setItem('materiais_fotos_env', JSON.stringify(fotos)); } catch (e) {}
+  // a marca de "foto já enviada" fica: se a contagem voltar da nuvem (estorno), não conta como pendente
+  for (const id of fora) { delete env[id]; FotoDB.apagar(id).catch(() => {}); }
   D().podaEm = corte.toISOString();
   versao++;
   return fora.length;

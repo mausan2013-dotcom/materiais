@@ -256,7 +256,8 @@ const DB = {
   },
   carregar() {
     try { this.dados = JSON.parse(localStorage.getItem(CHAVE)); } catch (e) { this.dados = null; }
-    if (!this.dados || !this.dados.versao) this.dados = this.vazio();
+    this.novo = !this.dados || !this.dados.versao;
+    if (this.novo) this.dados = this.vazio();
     this.dados.config = Object.assign(this.vazio().config, this.dados.config || {});
     for (const k of ['itens', 'contagens', 'reservas', 'movs']) if (!Array.isArray(this.dados[k])) this.dados[k] = [];
     if (!Array.isArray(this.dados.config.caixas)) this.dados.config.caixas = [];
@@ -265,12 +266,14 @@ const DB = {
     for (const i of this.dados.itens) if (i.maximo == null) { i.maximo = Number(i.padrao) || 0; i.minimo = Number(i.minimo) || 0; delete i.padrao; }
     this.dados.versao = 3;
     versao++;
+    if (this.novo) this.salvar(true);
   },
   salvar(semEnviar) {
     versao++;
     try { localStorage.setItem(CHAVE, JSON.stringify(this.dados)); }
-    catch (e) { alert('Não foi possível salvar no aparelho: ' + e.message); }
+    catch (e) { alert('Não foi possível salvar no aparelho: ' + e.message); return false; }
     if (!semEnviar) Nuvem.agendar();
+    return true;
   }
 };
 
@@ -1352,6 +1355,7 @@ VIEWS.ajustes = () => {
     $('#app').innerHTML = cartaoConta() + '<div class="card small muted">O técnico conta as caixas e vê saldos, reservas e relatórios. Cadastro, reserva, recebimento e ajustes são do supervisor.</div>';
     return;
   }
+  caixasNaTela = new Set(caixas().map((c) => c.id));
   $('#app').innerHTML = `
     <div class="lado"><div>
     <div class="card stack"><h2>Caixas e equipe</h2>
@@ -1368,9 +1372,10 @@ VIEWS.ajustes = () => {
       <div class="row wrap"><button class="btn grow" data-a="estoque-csv">Saldo das caixas (CSV)</button><button class="btn grow" data-a="backup">Backup (JSON)</button><button class="btn grow" data-a="restaurar">Restaurar backup</button></div>
       ${Nuvem.ativa() ? '' : '<button class="btn full danger" data-a="apagar">Apagar todos os dados deste aparelho</button>'}
     </div>
-    <div class="card small muted">Materiais · v3.0 · mesmos logins da Ferramentaria</div>
+    <div class="card small muted">Materiais · v3.6 · mesmos logins da Ferramentaria</div>
     </div></div>`;
 };
+let caixasNaTela = null;  // ids listados quando a tela de Ajustes foi desenhada
 function salvarCaixas(txt) {
   const cfg = D().config;
   const vistos = new Set();
@@ -1380,10 +1385,10 @@ function salvarCaixas(txt) {
     if (!numero || vistos.has(numero)) continue;
     vistos.add(numero);
     const posto = resto.join(' ').trim();
-    const c = cfg.caixas.find((x) => x.numero === numero);
+    const c = cfg.caixas.find((x) => x.numero === numero && x.ativa !== false) || cfg.caixas.find((x) => x.numero === numero);
     if (c) { c.posto = posto; c.ativa = true; } else cfg.caixas.push({ id: uid(), numero, posto, ativa: true });
   }
-  for (const c of cfg.caixas) if (!vistos.has(c.numero)) c.ativa = false;
+  for (const c of cfg.caixas) if (!vistos.has(c.numero) && (!caixasNaTela || caixasNaTela.has(c.id))) c.ativa = false;
   cfg.caixas.sort((a, b) => a.numero.localeCompare(b.numero, 'pt', { numeric: true }));
 }
 function restaurar(e) {
@@ -1419,6 +1424,28 @@ function digital(obj) {
   return (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36) + t.length.toString(36);
 }
 
+// Ajustes como saem de fábrica (aparelho novo ou que perdeu os dados)
+const deFabrica = (cfg) => digital(cfg) === digital(DB.vazio().config);
+// Caixa nunca é excluída (só desativada): a que existe só em uma das listas é mantida.
+// Mesmo número ativo com ids diferentes: ao enviar vale a da nuvem (a outra fica desativada).
+function juntarCaixas(cfg, outras, outrasValem = true) {
+  let mudou = false;
+  const num = (c) => String(c.numero).trim().toLowerCase();
+  for (const n of outras) {
+    if (cfg.caixas.some((c) => c.id === n.id)) continue;
+    const nova = Object.assign({}, n);
+    const iguais = cfg.caixas.filter((c) => c.ativa !== false && num(c) === num(n));
+    if (nova.ativa !== false && iguais.length) {
+      if (outrasValem) for (const c of iguais) { if (!outras.some((x) => x.id === c.id)) c.ativa = false; }
+      else continue;
+    }
+    cfg.caixas.push(nova);
+    mudou = true;
+  }
+  if (mudou) cfg.caixas.sort((a, b) => a.numero.localeCompare(b.numero, 'pt', { numeric: true }));
+  return mudou;
+}
+
 const Nuvem = {
   sessao: null, sinc: null, rodando: false, deNovo: false, timer: null, estado: 'ok', erro: '',
   carregar() {
@@ -1426,6 +1453,12 @@ const Nuvem = {
     try { this.sinc = JSON.parse(localStorage.getItem('materiais_sinc')); } catch (e) { this.sinc = null; }
     if (!this.sinc) this.sinc = { cursor: {}, enviado: {}, ultima: null };
     for (const c of COLECOES) this.sinc.enviado[c] = this.sinc.enviado[c] || {};
+    // Se os dados do aparelho se perderam, o controle de envio não vale mais: baixa tudo de novo
+    if (DB.novo || (this.sinc.disp && this.sinc.disp !== D().dispositivo)) { this.sinc.cursor = {}; for (const c of COLECOES) this.sinc.enviado[c] = {}; }
+    // Uma vez, ao atualizar para a v3.6: os ajustes e as caixas vêm da nuvem (a cópia do aparelho pode estar velha)
+    if (this.sinc.v !== 2) { delete this.sinc.cursor.config; delete this.sinc.enviado.config.config; this.sinc.v = 2; }
+    this.sinc.disp = D().dispositivo;
+    this.guardar();
   },
   guardar() {
     try {
@@ -1440,7 +1473,7 @@ const Nuvem = {
     return this.sessao ? !!this.sessao.expirada : !local;
   },
   sair() {
-    this.sessao = null; this.sinc = { cursor: {}, enviado: {}, ultima: null };
+    this.sessao = null; this.sinc = { cursor: {}, enviado: {}, ultima: null, v: 2, disp: D().dispositivo };
     for (const c of COLECOES) this.sinc.enviado[c] = {};
     this.guardar();
   },
@@ -1476,6 +1509,7 @@ const Nuvem = {
   },
   // Técnico só envia contagens sem estorno (a nuvem também recusa o resto)
   podeEnviar(col, obj) {
+    if (col === 'config' && deFabrica(obj)) return false;
     if (this.sessao.papel === 'supervisor') return true;
     return col === 'contagens' && !!obj && !obj.estorno;
   },
@@ -1521,11 +1555,21 @@ const Nuvem = {
       if (dLocal === dRemoto) { env[linha.id] = dRemoto; return false; }
       // Alterado aqui e ainda não enviado: o envio atualiza a nuvem (exceto: 1ª sincronização dos ajustes,
       // registros que este nível não envia, e estorno feito pelo supervisor, que sempre prevalece)
-      if (env[linha.id] !== dLocal && !(col === 'config' && primeira) && this.podeEnviar(col, local) && !linha.dados.estorno) return false;
+      if (env[linha.id] !== dLocal && !(col === 'config' && (primeira || deFabrica(local))) && this.podeEnviar(col, local) && !linha.dados.estorno) return false;
     }
+    const antes = col === 'config' && !primeira && !deFabrica(local) ? local.caixas : null;
     this.aplicar(col, linha.id, linha.dados);
+    // a nuvem veio sem caixas que este aparelho tinha (envio de aparelho desatualizado): mantém e devolve
+    if (antes) juntarCaixas(D().config, antes, false);
     env[linha.id] = dRemoto;
     return true;
+  },
+  async preservarCaixas() {
+    const cfg = D().config;
+    if (!this.podeEnviar('config', cfg) || this.sinc.enviado.config.config === digital(cfg)) return false;
+    const r = await this.api('mat_config?select=dados&id=eq.config');
+    const nuvem = r && r[0] && r[0].dados;
+    return !!nuvem && juntarCaixas(cfg, nuvem.caixas || []);
   },
   agendar(ms = 1500) {
     if (!this.ativa()) return;
@@ -1537,7 +1581,8 @@ const Nuvem = {
     if (this.rodando) { this.deNovo = true; return; }
     if (!navigator.onLine) { this.estado = 'offline'; this.mostrar(); return; }
     this.rodando = true; this.estado = 'enviando'; this.mostrar();
-    let chegou = false;
+    let chegou = false, semEspaco = false;
+    const gravar = () => { if (!DB.salvar(true)) { semEspaco = true; throw new Error('sem espaço para salvar no aparelho'); } };
     try {
       if (await this.carregarPapel()) chegou = true;
       for (const col of COLECOES) {
@@ -1547,14 +1592,16 @@ const Nuvem = {
         let maior = cursor;
         for (let offset = 0; ; offset += 1000) {
           const linhas = await this.api(`${TABELA[col]}?select=id,dados,sinc_em&sinc_em=gte.${encodeURIComponent(desde)}&order=sinc_em.asc,id.asc&limit=1000&offset=${offset}`);
-          for (const l of linhas) { if (this.receber(col, l, primeira)) chegou = true; maior = Math.max(maior, Date.parse(l.sinc_em)); }
+          let novas = false;
+          for (const l of linhas) { if (this.receber(col, l, primeira)) novas = true; maior = Math.max(maior, Date.parse(l.sinc_em)); }
+          if (novas) { chegou = true; gravar(); }
           if (linhas.length < 1000) break;
         }
         this.sinc.cursor[col] = maior;
       }
-      if (chegou) DB.salvar(true);
       for (const col of COLECOES) {
         const env = this.sinc.enviado[col];
+        if (col === 'config' && await this.preservarCaixas()) { chegou = true; gravar(); }
         const lote = [];
         for (const [id, obj] of this.registros(col)) { if (!this.podeEnviar(col, obj)) continue; const d = digital(obj); if (env[id] !== d) lote.push({ id, d, corpo: JSON.stringify({ id, dados: obj, dispositivo: D().dispositivo }) }); }
         for (let i = 0; i < lote.length; i += 200) {
@@ -1571,7 +1618,8 @@ const Nuvem = {
       this.erro = e.message;
       if (this.sessao && this.sessao.expirada) { this.guardar(); this.rodando = false; render(); return; }
     }
-    this.guardar();
+    // se o aparelho recusou gravar, o controle de envio volta ao que estava salvo
+    if (semEspaco) this.carregar(); else this.guardar();
     this.rodando = false;
     this.mostrar();
     const ae = document.activeElement;

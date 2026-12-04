@@ -236,6 +236,107 @@ const DIAS_CONTAGEM_VELHA = 7;
 // Formulário "Materiais das caixas amarelas" (SAP, nome) — todos un, mín. 5, máx. 15
 const LISTA_CAIXAS = [["58551R", "TRAVA DE ENGATE DUAL 3/8\"X2\"X4\""], ["115890", "TRAVA PATA PINO \"T\""], ["116002", "PINO T SEM ABA PARA CHAVETA DO ENGATE"], ["50865", "PARAFUSO FRANCES 3/4'' X 2.1/2'' UNC"], ["2838", "PORCA SEXTAVADA AUTOTRAVANTE 3/4POL"], ["11927", "PINO MANDIBULA ENGATE TIPO E"], ["142759", "PORCA CASTELO SEXTA. C/ COROA M20 MA 2.5"], ["138339", "PARAFUSO SX 8.8 M20X185MM ABRAC TIPO F"], ["38693", "PARAFUSO SEXTAVADO 7/8\"X 4.1/2\" UNC"], ["1672", "PORCA 7/8\""], ["107955", "DISP ANTIQ BARRA COMPRESSAO BIT LARGA"], ["3688", "CHAVETA SAPATA FREIO VAGOES"]];
 
+/* ---------- Disco do aparelho (v3.8) ----------
+   Os dados ficam no IndexedDB. O localStorage tem uns 5 MB para o endereço INTEIRO (Materiais, Ferramentaria
+   e o link antigo do Revistamento dividem) e encheu. Dados e controle de envio são gravados na MESMA transação:
+   o controle nunca fica à frente dos dados. Sem IndexedDB, continua no localStorage como antes. */
+const NO_DISCO = { dados: CHAVE, sinc: 'materiais_sinc', sessao: 'materiais_sessao' };
+const lsLer = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const Disco = {
+  idb: false, erro: '', _p: null, _fila: Promise.resolve(), _prox: null,
+  abrir() {
+    if (!this._p) this._p = new Promise((res, rej) => {
+      const t = setTimeout(() => rej(new Error('o armazenamento não respondeu')), 8000);
+      const q = indexedDB.open('materiais_dados', 1);
+      q.onupgradeneeded = () => q.result.createObjectStore('kv');
+      q.onsuccess = () => { clearTimeout(t); const db = q.result; db.onclose = db.onversionchange = () => { db.close(); this._p = null; }; res(db); };
+      q.onerror = () => { clearTimeout(t); rej(q.error); };
+    }).catch((e) => { this._p = null; throw e; });
+    return this._p;
+  },
+  async tx(modo, fn) {
+    // o iPhone às vezes derruba a conexão com o app em segundo plano: reabre e tenta mais uma vez
+    for (let vez = 1; ; vez++) {
+      try {
+        const db = await this.abrir();
+        return await new Promise((res, rej) => {
+          const t = db.transaction('kv', modo), r = fn(t.objectStore('kv'));
+          t.oncomplete = () => res(r); t.onerror = t.onabort = () => rej(t.error || new Error('gravação cancelada'));
+        });
+      } catch (e) { this._p = null; if (vez > 1) throw e; }
+    }
+  },
+  async ler() {
+    const r = await this.tx('readonly', (st) => Object.keys(NO_DISCO).map((k) => [k, st.get(k)]));
+    return Object.fromEntries(r.map(([k, q]) => [k, q.result == null ? null : q.result]));
+  },
+  escrever(m) { return this.tx('readwrite', (st) => { for (const [k, v] of Object.entries(m)) if (v == null) st.delete(k); else st.put(v, k); }); },
+  // lê o que está guardado; na 1ª vez passa do localStorage para o IndexedDB e só então libera o espaço antigo
+  async iniciar() {
+    const velho = {};
+    for (const [k, ls] of Object.entries(NO_DISCO)) velho[k] = lsLer(ls);
+    let novo;
+    try { novo = await this.ler(); }
+    catch (e) {
+      if (lsLer('materiais_idb')) throw e;   // os dados estão no IndexedDB: não começar do zero por cima
+      return velho;
+    }
+    const m = {};
+    for (const k of Object.keys(NO_DISCO)) m[k] = novo[k] != null ? novo[k] : velho[k];
+    // sobrou algo no localStorage já tendo dados no IndexedDB (ex.: tela antiga aberta ao lado): junta
+    if (novo.dados != null && velho.dados != null) Object.assign(m, juntarCopias(m, velho));
+    try {
+      await this.escrever(m);
+      const lido = await this.ler();
+      if (Object.keys(NO_DISCO).some((k) => lido[k] !== m[k])) throw new Error('cópia diferente');
+    } catch (e) {
+      if (lsLer('materiais_idb') || (novo.dados != null && velho.dados == null)) throw e;
+      if (novo.dados == null) await this.escrever({ dados: null, sinc: null, sessao: null }).catch(() => {});
+      return velho;
+    }
+    this.idb = true;
+    try { for (const ls of Object.values(NO_DISCO)) localStorage.removeItem(ls); localStorage.setItem('materiais_idb', '1'); } catch (e) {}
+    return m;
+  },
+  // grava o estado atual; pedidos em sequência se juntam numa gravação só. Devolve true/false.
+  salvar() {
+    if (!this._prox) this._fila = this._prox = this._fila.then(() => { this._prox = null; return this.gravar(); });
+    return this._prox;
+  },
+  async gravar() {
+    try {
+      const m = { dados: JSON.stringify(DB.dados) };
+      if (Nuvem.sinc) { m.sinc = JSON.stringify(Nuvem.sinc); m.sessao = JSON.stringify(Nuvem.sessao); }
+      if (this.idb) await this.escrever(m);
+      else for (const k of Object.keys(m)) localStorage.setItem(NO_DISCO[k], m[k]);   // dados primeiro
+      this.erro = '';
+      return true;
+    } catch (e) { this.erro = (e && e.message) || 'falha ao gravar'; return false; }
+  }
+};
+function juntarCopias(atual, velho) {
+  try {
+    const a = JSON.parse(atual.dados), b = JSON.parse(velho.dados);
+    const sa = JSON.parse(atual.sinc), sb = JSON.parse(velho.sinc);
+    const envio = (s, col) => (s && s.enviado && s.enviado[col]) || {};
+    for (const col of ['itens', 'contagens', 'reservas', 'movs']) {
+      for (const r of b[col] || []) {
+        a[col] = a[col] || [];
+        const i = a[col].findIndex((x) => x.id === r.id), env = envio(sa, col), envB = envio(sb, col);
+        if (i >= 0) {
+          const x = a[col][i];
+          const vale = digital(r) !== digital(x) && ((r.estorno && !x.estorno) || (envB[r.id] !== digital(r) && env[x.id] === digital(x)));
+          if (!vale) continue;
+          a[col][i] = r;
+        } else a[col].push(r);
+        if (envB[r.id]) env[r.id] = envB[r.id]; else delete env[r.id];
+      }
+    }
+    if (!a.rascunho && b.rascunho && !(a.contagens || []).some((c) => c.id === b.rascunho.id)) a.rascunho = b.rascunho;
+    return { dados: JSON.stringify(a), sinc: JSON.stringify(sa) };
+  } catch (e) { return {}; }
+}
+
 /* ---------- Armazenamento ---------- */
 let versao = 0;  // muda a cada alteração: invalida o cálculo de saldos
 const DB = {
@@ -254,8 +355,8 @@ const DB = {
       rascunho: null  // contagem em andamento: fica só neste aparelho
     };
   },
-  carregar() {
-    try { this.dados = JSON.parse(localStorage.getItem(CHAVE)); } catch (e) { this.dados = null; }
+  carregar(texto) {
+    try { this.dados = JSON.parse(texto); } catch (e) { this.dados = null; }
     this.novo = !this.dados || !this.dados.versao;
     if (this.novo) this.dados = this.vazio();
     this.dados.config = Object.assign(this.vazio().config, this.dados.config || {});
@@ -268,12 +369,13 @@ const DB = {
     versao++;
     if (this.novo) this.salvar(true);
   },
-  salvar(semEnviar) {
+  // a memória vale na hora; a gravação no aparelho termina em seguida (a promessa diz se deu certo)
+  salvar(semEnviar, semAviso) {
     versao++;
-    try { localStorage.setItem(CHAVE, JSON.stringify(this.dados)); }
-    catch (e) { alert('Não foi possível salvar no aparelho: ' + e.message); return false; }
-    if (!semEnviar) Nuvem.agendar();
-    return true;
+    if (!semEnviar) Nuvem.agendar();   // envia mesmo se o aparelho não conseguir guardar
+    const p = Disco.salvar();
+    if (!semAviso) p.then((ok) => { if (!ok) alert('Não foi possível salvar no aparelho: ' + Disco.erro + '. Não feche o app antes de o ☁ mostrar ✓.'); });
+    return p;
   }
 };
 
@@ -467,6 +569,7 @@ function topo(titulo, voltar) {
   Nuvem.mostrar();
 }
 function render() {
+  if (!DB.dados) return;   // ainda lendo o aparelho
   if (Nuvem.precisaLogin()) return telaLogin();
   const r = rota();
   const aba = { item: 'materiais', res: 'reserva', contagem: 'contar', caixa: 'inicio' }[r.nome] || r.nome;
@@ -740,6 +843,7 @@ async function fotoDaContagem(c) {
 let fechando = false;
 async function fecharContagem() {
   const r = D().rascunho;
+  if (!r) return;
   const itens = ativos();
   const falt = itens.filter((i) => r.contagens[i.id] == null);
   if (falt.length) {
@@ -763,8 +867,9 @@ async function fecharContagem() {
     linhas: itens.map((i) => ({ itemId: i.id, codigo: i.codigo || '', nome: i.nome, unidade: i.unidade, anterior: ultContagem(r.caixaId, i.id) || saldo(r.caixaId, i.id) ? saldo(r.caixaId, i.id) : null, contado: r.contagens[i.id], custo: Number(i.custo) || 0 })) };
   D().contagens.push(c);
   D().rascunho = null; filtroCont = '';
-  DB.salvar(); vibrar(80);
+  const salvou = await DB.salvar(false, true); vibrar(80);
   ir('contagem/' + encodeURIComponent(c.id));
+  if (!salvou) modal({ titulo: 'Contagem sem salvar no aparelho', ok: 'Entendi', cancelar: null, corpo: '<p>O aparelho não conseguiu guardar esta contagem. <b>Não feche nem recarregue o app</b> até o ☁ no topo confirmar o envio.</p>' });
 }
 // Consumo = anterior − contado (sem anterior = primeira contagem da caixa, não há consumo)
 const consumoLinha = (l) => (l.anterior == null ? 0 : r3(l.anterior - l.contado));
@@ -1379,7 +1484,7 @@ VIEWS.ajustes = () => {
       <div class="row wrap"><button class="btn grow" data-a="estoque-csv">Saldo das caixas (CSV)</button><button class="btn grow" data-a="backup">Backup (JSON)</button><button class="btn grow" data-a="restaurar">Restaurar backup</button></div>
       ${Nuvem.ativa() ? '' : '<button class="btn full danger" data-a="apagar">Apagar todos os dados deste aparelho</button>'}
     </div>
-    <div class="card small muted">Materiais · v3.7 · mesmos logins da Ferramentaria</div>
+    <div class="card small muted">Materiais · v3.8 · mesmos logins da Ferramentaria</div>
     </div></div>`;
 };
 let caixasNaTela = null;  // ids listados quando a tela de Ajustes foi desenhada
@@ -1405,7 +1510,7 @@ function restaurar(e) {
     let d; try { d = JSON.parse(r.result); } catch (x) { return toast('Arquivo inválido'); }
     if (!d || !Array.isArray(d.itens)) return toast('Não é um backup do Materiais');
     modal({ titulo: 'Restaurar backup?', perigo: true, ok: 'Restaurar', corpo: `<p>${d.itens.length} materiais e ${(d.contagens || []).length} contagens substituirão os dados deste aparelho${Nuvem.ativa() ? ' e serão enviados à nuvem' : ''}.</p>`,
-      aoConfirmar() { d.dispositivo = D().dispositivo; d.rascunho = null; localStorage.setItem(CHAVE, JSON.stringify(d)); DB.carregar(); DB.salvar(); toast('Backup restaurado'); render(); } });
+      aoConfirmar() { d.dispositivo = D().dispositivo; d.rascunho = null; DB.carregar(JSON.stringify(d)); DB.salvar(); toast('Backup restaurado'); render(); } });
   };
   r.readAsText(f); e.target.value = '';
 }
@@ -1486,9 +1591,9 @@ function podar(emBaixa) {
 
 const Nuvem = {
   sessao: null, sinc: null, rodando: false, deNovo: false, timer: null, estado: 'ok', erro: '',
-  carregar() {
-    try { this.sessao = JSON.parse(localStorage.getItem('materiais_sessao')); } catch (e) { this.sessao = null; }
-    try { this.sinc = JSON.parse(localStorage.getItem('materiais_sinc')); } catch (e) { this.sinc = null; }
+  carregar(sessao, sinc) {
+    try { this.sessao = JSON.parse(sessao); } catch (e) { this.sessao = null; }
+    try { this.sinc = JSON.parse(sinc); } catch (e) { this.sinc = null; }
     if (!this.sinc) this.sinc = { cursor: {}, enviado: {}, ultima: null };
     for (const c of COLECOES) this.sinc.enviado[c] = this.sinc.enviado[c] || {};
     // Se os dados do aparelho se perderam, o controle de envio não vale mais: baixa tudo de novo
@@ -1498,12 +1603,7 @@ const Nuvem = {
     this.sinc.disp = D().dispositivo;
     this.guardar();
   },
-  guardar() {
-    try {
-      localStorage.setItem('materiais_sessao', JSON.stringify(this.sessao));
-      localStorage.setItem('materiais_sinc', JSON.stringify(this.sinc));
-    } catch (e) {}
-  },
+  guardar() { return Disco.salvar(); },
   ativa() { return !!this.sessao; },
   precisaLogin() {
     let local = false;
@@ -1620,7 +1720,8 @@ const Nuvem = {
     if (!navigator.onLine) { this.estado = 'offline'; this.mostrar(); return; }
     this.rodando = true; this.estado = 'enviando'; this.mostrar();
     let chegou = false, semEspaco = false;
-    const gravar = () => { if (!DB.salvar(true)) { semEspaco = true; throw new Error('sem espaço para salvar no aparelho'); } };
+    // se o aparelho não conseguir guardar o que chegou, segue na memória: o envio das contagens não pode parar
+    const gravar = async () => { semEspaco = !(await DB.salvar(true, true)); };
     try {
       if (await this.carregarPapel()) chegou = true;
       for (const col of COLECOES) {
@@ -1636,7 +1737,7 @@ const Nuvem = {
             // 1º download, ou antiga que voltou depois da limpeza desta semana: limpa antes de gravar
             if (col === 'contagens' && (primeira || D().podaEm === corteSemanal().toISOString())) podar(true);
             if (novas.some((id) => this.obter(col, id))) chegou = true;
-            gravar();
+            await gravar();
           }
           if (linhas.length < 1000) break;
         }
@@ -1644,7 +1745,7 @@ const Nuvem = {
       }
       for (const col of COLECOES) {
         const env = this.sinc.enviado[col];
-        if (col === 'config' && await this.preservarCaixas()) { chegou = true; gravar(); }
+        if (col === 'config' && await this.preservarCaixas()) { chegou = true; await gravar(); }
         const lote = [];
         for (const [id, obj] of this.registros(col)) { if (!this.podeEnviar(col, obj)) continue; const d = digital(obj); if (env[id] !== d) lote.push({ id, d, corpo: JSON.stringify({ id, dados: obj, dispositivo: D().dispositivo }) }); }
         for (let i = 0; i < lote.length; i += 200) {
@@ -1655,7 +1756,7 @@ const Nuvem = {
       }
       try { await this.enviarFotos(); } catch (e) { if (!(e instanceof TypeError)) this.erroFoto = e.message; }
       // só depois de uma sincronização completa
-      if (podar()) { chegou = true; gravar(); }
+      if (podar()) { chegou = true; await gravar(); }
       this.sinc.ultima = agora();
       this.estado = 'ok'; this.erro = '';
     } catch (e) {
@@ -1663,8 +1764,8 @@ const Nuvem = {
       this.erro = e.message;
       if (this.sessao && this.sessao.expirada) { this.guardar(); this.rodando = false; render(); return; }
     }
-    // se o aparelho recusou gravar, o controle de envio volta ao que estava salvo
-    if (semEspaco) this.carregar(); else this.guardar();
+    semEspaco = !(await this.guardar());
+    if (semEspaco && this.estado === 'ok') { this.estado = 'erro'; this.erro = 'enviado, mas sem salvar no aparelho'; }
     this.rodando = false;
     this.mostrar();
     const ae = document.activeElement;
@@ -1891,14 +1992,23 @@ $('#arqBackup').addEventListener('change', restaurar);
 window.addEventListener('hashchange', render);
 
 /* ---------- Início ---------- */
-DB.carregar();
-Nuvem.carregar();
-render();
-Nuvem.sincronizar();
-window.addEventListener('online', () => Nuvem.sincronizar());
-window.addEventListener('offline', () => { Nuvem.estado = 'offline'; Nuvem.mostrar(); });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') Nuvem.sincronizar(); });
-setInterval(() => { if (document.visibilityState === 'visible') Nuvem.sincronizar(); }, 60000);
+async function iniciar() {
+  let g;
+  try { g = await Disco.iniciar(); }
+  catch (e) {
+    $('#app').innerHTML = '<div class="card stack" style="margin:16px auto;max-width:460px"><b>Não consegui abrir os dados deste aparelho.</b><p class="small muted" style="margin:0">Nada foi apagado. Feche o app e abra de novo.</p><button class="btn big primary" onclick="location.reload()">Tentar de novo</button></div>';
+    return;
+  }
+  DB.carregar(g.dados);
+  Nuvem.carregar(g.sessao, g.sinc);
+  render();
+  Nuvem.sincronizar();
+  window.addEventListener('online', () => Nuvem.sincronizar());
+  window.addEventListener('offline', () => { Nuvem.estado = 'offline'; Nuvem.mostrar(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') Nuvem.sincronizar(); });
+  setInterval(() => { if (document.visibilityState === 'visible') Nuvem.sincronizar(); }, 60000);
+}
+iniciar();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 </script>
